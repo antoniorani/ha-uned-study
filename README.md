@@ -23,14 +23,9 @@ No HACS installation and no files under `custom_components` are required.
 
 The study engine can be sophisticated; the interface should not be.
 
-The normal user chooses only:
+The home screen offers smart study, study by topic, last failed questions, and mock exams for test subjects. Smart study selects a finite set of up to 20 questions using the adaptive scheduler. Topic tests offer a choice of length; the last-failed mode selects all questions whose most recent graded attempt was incorrect, including mock exams. Questions are not repeated within these sessions.
 
-- the subject;
-- **Continue** for smart study;
-- optionally a specific **Topic**;
-- **Mock exam** for test subjects.
-
-Weak questions, due reviews, new material and academic importance are mixed automatically by the scheduler instead of being exposed as separate study modes.
+Study feedback stays on the question. Sessions can be paused and resumed, and finishing opens a results summary. Subjects can be archived/restored and sorted independently by each user.
 
 ## Persistence
 

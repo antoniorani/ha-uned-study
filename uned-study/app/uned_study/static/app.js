@@ -12,6 +12,12 @@
     exam: null,
     itemStarted: 0,
     examTimer: null,
+    session: null,
+    archived: false,
+    homeGeneration: 0,
+    homePoll: null,
+    busy: false,
+    pendingAnswer: null,
   };
 
   let themePoll = null;
@@ -325,10 +331,12 @@
 
   function shell(body, title = "UNED Study", back = null) {
     clearExamTimer();
+    if (state.homePoll) clearTimeout(state.homePoll);
+    state.homePoll = null;
     root.innerHTML = `
       <div class="shell">
         <div class="header">
-          ${back ? `<button class="btn ghost" id="back">←</button>` : ""}
+          ${back ? `<button class="btn ghost" id="back" aria-label="Volver atrás">←</button>` : ""}
           <div>
             <div class="eyebrow">UNED Study</div>
             <h1>${escapeHtml(title)}</h1>
@@ -362,316 +370,361 @@
     return value == null ? "—" : `${Math.round(value * 100)}%`;
   }
 
-  async function home() {
+
+  const sortModes = [
+    ["favorites", "Favoritas primero"], ["name", "Nombre A–Z"],
+    ["recent", "Último estudio"], ["progress", "Progreso"],
+    ["manual", "Orden manual"],
+  ];
+
+  function sortedSubjects(data) {
+    const subjects = [...data.subjects];
+    const byName = (a,b) => a.title.localeCompare(b.title, "es");
+    const mode = data.sort_mode || "favorites";
+    return subjects.sort((a,b) => {
+      if (mode === "manual") return (a.display_order ?? 1e9) - (b.display_order ?? 1e9) || byName(a,b);
+      if (mode === "recent") return (b.last_studied_at || "").localeCompare(a.last_studied_at || "") || byName(a,b);
+      if (mode === "progress") return ((b.progress?.studied || 0) / (b.progress?.total || 1)) - ((a.progress?.studied || 0) / (a.progress?.total || 1)) || byName(a,b);
+      if (mode === "favorites") return Number(!!b.favorite)-Number(!!a.favorite) || (a.favorite_order ?? 1e9)-(b.favorite_order ?? 1e9) || byName(a,b);
+      return byName(a,b);
+    });
+  }
+
+  function sessionLabel(session) {
+    if (session.kind === "topic") return session.topic_title || "Test por tema";
+    if (session.kind === "failed") return "Últimos fallos";
+    if (session.kind === "exam") return "Simulacro";
+    return "Estudio inteligente";
+  }
+
+  function sessionButton(session) {
+    return `<button class="btn secondary resume-button" data-resume="${escapeHtml(session.session_id)}">
+      <strong>Continuar · ${escapeHtml(sessionLabel(session))}</strong>
+      <span class="small muted">${session.answered_count || 0}${session.question_count ? "/" + session.question_count : ""} respondidas</span>
+    </button>`;
+  }
+
+  async function home({refresh = true} = {}) {
+    const generation = ++state.homeGeneration;
     state.subjectId = null;
     state.sessionId = null;
     state.currentItem = null;
+    state.session = null;
+    state.busy = false;
+    state.pendingAnswer = null;
     loading();
-
     try {
-      const data = await api("api/dashboard");
-      state.dashboard = data;
-
-      const cards = data.subjects.length
-        ? data.subjects.map((subject) => {
-            const p = subject.progress || {};
-            const examCount = Number(subject.exam_question_count || 0);
-            const primary = subject.active_session
-              ? "Continuar"
-              : "Estudiar";
-            const examInProgress =
-              subject.active_session?.kind === "exam";
-            return `
-              <article class="card" data-subject="${escapeHtml(subject.id)}">
-                <div class="subject-title">
-                  <h2>${escapeHtml(subject.title)}</h2>
-                  <button
-                    class="btn star"
-                    data-favorite="${escapeHtml(subject.id)}"
-                    data-value="${subject.favorite ? "0" : "1"}"
-                    aria-label="Favorito">
-                    ${subject.favorite ? "★" : "☆"}
-                  </button>
-                </div>
-                <div class="muted small">
-                  ${subject.type === "test" ? "Test" : "Tarjetas"}
-                  ${examCount ? ` · ${examCount} ${examCount === 1 ? "pregunta" : "preguntas"} de examen` : ""}
-                </div>
-                <div class="progress-line">
-                  <span>${p.studied || 0}/${p.total || 0} estudiadas</span>
-                  <span>${p.due || 0} para repasar</span>
-                  <span>${percent(p.accuracy)} acierto</span>
-                </div>
-                <div class="actions">
-                  <button class="btn hero-action" data-continue="${escapeHtml(subject.id)}">
-                    ${primary}
-                  </button>
-                  ${examInProgress ? "" : `
-                    <button class="btn secondary" data-topic="${escapeHtml(subject.id)}">
-                      Tema
-                    </button>
-                    ${subject.exam_available ? `
-                      <button class="btn secondary" data-exam="${escapeHtml(subject.id)}">
-                        Simulacro
-                      </button>
-                    ` : ""}
-                  `}
-                </div>
-              </article>
-            `;
-          }).join("")
-        : `<div class="card">
-            <strong>No hay asignaturas disponibles.</strong>
-            <p class="muted small">El contenido se sincroniza automáticamente.</p>
-          </div>`;
-
-      const syncText = data.content?.last_error
-        ? "Usando contenido guardado · sincronización pendiente"
-        : data.content?.last_sync
-          ? "Contenido actualizado automáticamente"
-          : "Preparando contenido";
-
-      shell(
-        `
-          <div class="grid">${cards}</div>
-          <div class="footer">
-            UNED Study ${escapeHtml(data.app?.version || "dev")} · ${escapeHtml(syncText)}
-          </div>
-        `,
-        data.user?.name ? `Hola, ${data.user.name}` : "Asignaturas"
-      );
-
-      if (
-        data.subjects.length === 0
-        && !data.content?.last_error
-        && !data.content?.last_sync
-      ) {
-        window.setTimeout(() => {
-          if (!state.subjectId && !state.sessionId) home();
-        }, 3000);
-      }
-
-      root.querySelectorAll("[data-favorite]").forEach((button) => {
-        button.onclick = async () => {
-          try {
-            await api(
-              `api/subjects/${encodeURIComponent(button.dataset.favorite)}/favorite`,
-              {
-                method: "POST",
-                body: {favorite: button.dataset.value === "1"},
-              }
-            );
-            await home();
-          } catch (error) {
-            showError(error);
-          }
-        };
-      });
-
-      root.querySelectorAll("[data-continue]").forEach((button) => {
-        button.onclick = () => continueSubject(button.dataset.continue);
-      });
-      root.querySelectorAll("[data-topic]").forEach((button) => {
-        button.onclick = () => topicPicker(button.dataset.topic);
-      });
-      root.querySelectorAll("[data-exam]").forEach((button) => {
-        button.onclick = () => examIntro(button.dataset.exam);
-      });
+      const data = await api(`api/dashboard?refresh=${refresh ? "1" : "0"}`);
+      if (generation !== state.homeGeneration || state.subjectId) return;
+      renderHome(data, generation);
     } catch (error) {
-      showError(error);
+      showError(error, home);
     }
   }
 
-  async function continueSubject(subjectId) {
+  function renderHome(data, generation) {
+    state.dashboard = data;
+    const subjects = sortedSubjects(data);
+    const visible = subjects.filter(subject => !!subject.archived === state.archived);
+    const activeCount = subjects.filter(subject => !subject.archived).length;
+    const due = subjects.filter(subject => !subject.archived).reduce((sum, subject) => sum + (subject.progress?.due || 0), 0);
+    const failed = subjects.filter(subject => !subject.archived).reduce((sum, subject) => sum + (subject.failed_count || 0), 0);
+    const cards = visible.map((subject, index) => {
+      const p = subject.progress || {};
+      const coverage = p.total ? Math.round((p.studied || 0) / p.total * 100) : 0;
+      const id = escapeHtml(subject.id);
+      const sessions = subject.sessions || [];
+      return `
+        <article class="card subject-card">
+          <div class="subject-title">
+            <h2>${escapeHtml(subject.title)}</h2>
+            <button class="btn star" data-favorite="${id}" data-value="${subject.favorite ? "0" : "1"}"
+              aria-label="${subject.favorite ? "Quitar de favoritas" : "Marcar favorita"}" aria-pressed="${!!subject.favorite}">
+              ${subject.favorite ? "★" : "☆"}</button>
+          </div>
+          <div class="muted small">${subject.type === "test" ? "Test" : "Tarjetas"}${subject.exam_question_count ? " · " + subject.exam_question_count + " de examen" : ""}</div>
+          <div class="subject-coverage"><span>${p.studied || 0} de ${p.total || 0} estudiadas</span><strong>${coverage}%</strong></div>
+          <progress value="${coverage}" max="100" aria-label="Cobertura del temario"></progress>
+          <div class="progress-line"><span>${p.due || 0} repasos</span><span>${percent(p.accuracy)} acierto</span></div>
+          ${state.archived ? "" : `
+            ${sessions.length ? `<div class="resume-list">${sessionButton(sessions[0])}
+              ${sessions.length > 1 ? `<details><summary>Otras sesiones (${sessions.length-1})</summary>${sessions.slice(1).map(sessionButton).join("")}</details>` : ""}
+            </div>` : ""}
+            <div class="actions subject-actions">
+              <button class="btn hero-action" data-continue="${id}">${sessions.length ? "Nuevo estudio" : "Estudiar"}</button>
+              <button class="btn secondary" data-topic="${id}">Por temas</button>
+              ${subject.exam_available ? `<button class="btn secondary" data-exam="${id}">Simulacro</button>` : ""}
+              ${subject.type === "test" ? `<button class="btn secondary failed-action" data-failed="${id}" ${subject.failed_count ? "" : "disabled"}>Últimos fallos (${subject.failed_count || 0})</button>` : ""}
+            </div>
+          `}
+          <div class="subject-tools">
+            ${data.sort_mode === "manual" ? `<button class="btn ghost" data-move="${id}" data-step="-1" aria-label="Subir asignatura" ${index === 0 ? "disabled" : ""}>↑</button><button class="btn ghost" data-move="${id}" data-step="1" aria-label="Bajar asignatura" ${index === visible.length-1 ? "disabled" : ""}>↓</button>` : ""}
+            <button class="btn ghost small" data-archive="${id}" data-value="${state.archived ? "0" : "1"}">${state.archived ? "Restaurar asignatura" : "Archivar"}</button>
+          </div>
+        </article>`;
+    }).join("");
+
+    const syncText = data.content?.syncing ? "Comprobando contenido…" : data.content?.last_error
+      ? "Usando copia local · error de sincronización" : "Contenido actualizado automáticamente";
+    shell(`
+      <div class="home-overview">
+        <div><strong>${activeCount}</strong><span>Asignaturas activas</span></div>
+        <div><strong>${due}</strong><span>Repasos pendientes</span></div>
+        <div><strong>${failed}</strong><span>Últimos fallos</span></div>
+      </div>
+      <div class="home-toolbar">
+        <div class="tabs" aria-label="Asignaturas">
+          <button class="btn ${state.archived ? "secondary" : ""}" id="active-tab" aria-pressed="${!state.archived}">Activas (${activeCount})</button>
+          <button class="btn ${state.archived ? "" : "secondary"}" id="archive-tab" aria-pressed="${state.archived}">Archivadas (${subjects.length-activeCount})</button>
+        </div>
+        <label class="sort-label">Ordenar <select id="sort-mode">${sortModes.map(([mode,label]) => `<option value="${mode}" ${(data.sort_mode || "favorites") === mode ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+      </div>
+      <div class="grid">${cards || `<div class="card">${state.archived ? "No tienes asignaturas archivadas." : "No hay asignaturas activas."}</div>`}</div>
+      <div class="footer">UNED Study ${escapeHtml(data.app?.version || "dev")} · ${escapeHtml(syncText)}</div>
+    `, data.user?.name ? `Hola, ${data.user.name}` : "Mis asignaturas");
+    document.getElementById("active-tab").onclick = () => { state.archived = false; renderHome(data, generation); };
+    document.getElementById("archive-tab").onclick = () => { state.archived = true; renderHome(data, generation); };
+    const persistHome = async (path, body) => {
+      try { await api(path, {method: "POST", body}); await home({refresh:false}); }
+      catch (error) { showError(error, () => home({refresh:false})); }
+    };
+    document.getElementById("sort-mode").onchange = e => persistHome("api/dashboard/order", {mode:e.target.value});
+    root.querySelectorAll("[data-move]").forEach(button => button.onclick = () => {
+      const pos = visible.findIndex(s => s.id === button.dataset.move);
+      const other = visible[pos + Number(button.dataset.step)];
+      if (!other) return;
+      const ids = subjects.map(s => s.id);
+      const a = ids.indexOf(button.dataset.move), b = ids.indexOf(other.id);
+      [ids[a], ids[b]] = [ids[b], ids[a]];
+      return persistHome("api/dashboard/order", {mode:"manual", ids});
+    });
+    root.querySelectorAll("[data-favorite]").forEach(button => button.onclick = () => persistHome(
+      `api/subjects/${encodeURIComponent(button.dataset.favorite)}/favorite`, {favorite:button.dataset.value === "1"}));
+    root.querySelectorAll("[data-archive]").forEach(button => button.onclick = () => persistHome(
+      `api/subjects/${encodeURIComponent(button.dataset.archive)}/archive`, {archived:button.dataset.value === "1"}));
+    root.querySelectorAll("[data-continue]").forEach(button => button.onclick = () => startStudy(button.dataset.continue, "continue", {count:20}));
+    root.querySelectorAll("[data-failed]").forEach(button => button.onclick = () => startStudy(button.dataset.failed, "failed", {count:"all"}));
+    root.querySelectorAll("[data-topic]").forEach(button => button.onclick = () => topicPicker(button.dataset.topic));
+    root.querySelectorAll("[data-exam]").forEach(button => button.onclick = () => examIntro(button.dataset.exam));
+    bindResumes();
+    if (data.content?.syncing) {
+      state.homePoll = window.setTimeout(async () => {
+        if (state.subjectId || generation !== state.homeGeneration) return;
+        try {
+          const updated = await api("api/dashboard?refresh=0");
+          if (!state.subjectId && generation === state.homeGeneration) renderHome(updated, generation);
+        } catch (_error) { /* Cached dashboard remains available. */ }
+      }, 1500);
+    }
+  }
+
+  function bindResumes() {
+    root.querySelectorAll("[data-resume]").forEach(button => button.onclick = () => resumeStudy(button.dataset.resume));
+  }
+
+  async function openSession(session, subjectId) {
+    state.subjectId = session.subject_id || subjectId;
+    state.sessionId = session.session_id;
+    state.session = session;
+    state.pendingAnswer = null;
+    state.busy = false;
+    if (session.kind === "exam") await loadExam(session.session_id);
+    else await nextStudyItem();
+  }
+
+  async function startStudy(subjectId, mode, body) {
+    state.subjectId = subjectId;
     loading("Preparando estudio…");
     try {
-      const session = await api(
-        `api/subjects/${encodeURIComponent(subjectId)}/continue`,
-        {method: "POST"}
-      );
-      state.subjectId = subjectId;
-      state.sessionId = session.session_id;
-      if (session.kind === "exam") {
-        await loadExam(session.session_id);
-      } else {
-        await nextStudyItem();
-      }
+      const session = await api(`api/subjects/${encodeURIComponent(subjectId)}/${mode}`, {method:"POST", body});
+      await openSession(session, subjectId);
     } catch (error) {
-      showError(error);
+      showError(error, mode === "topic" ? () => topicPicker(subjectId) : home);
     }
+  }
+
+  async function resumeStudy(sessionId) {
+    ++state.homeGeneration;
+    loading("Recuperando sesión…");
+    try {
+      const session = await api(`api/sessions/${encodeURIComponent(sessionId)}/resume`, {method:"POST"});
+      await openSession(session, session.subject_id);
+    } catch (error) { showError(error, home); }
   }
 
   async function topicPicker(subjectId) {
+    ++state.homeGeneration;
+    state.subjectId = subjectId;
+    state.sessionId = null;
+    state.session = null;
     loading();
     try {
-      const subject = await api(
-        `api/subjects/${encodeURIComponent(subjectId)}`
-      );
-      state.subjectId = subjectId;
-      const stats = new Map(
-        (subject.statistics?.topics || []).map((item) => [item.id, item])
-      );
-      const topics = subject.topics.map((topic) => {
+      const subject = await api(`api/subjects/${encodeURIComponent(subjectId)}`);
+      const stats = new Map((subject.statistics?.topics || []).map(item => [item.id,item]));
+      const topics = subject.topics.map(topic => {
         const value = stats.get(topic.id) || {};
-        return `
-          <button class="topic" data-start-topic="${escapeHtml(topic.id)}">
-            <strong>${escapeHtml(topic.title)}</strong>
-            <span class="muted small">
-              ${value.studied || 0}/${value.total || 0} estudiadas
-              · ${value.due || 0} para repasar
-            </span>
-          </button>
-        `;
+        const count = value.total || 0;
+        const pct = count ? Math.round((value.studied || 0)/count*100) : 0;
+        const sessions = (subject.sessions || []).filter(s => s.kind === "topic" && s.topic_id === topic.id);
+        return `<article class="card topic-card">
+          <strong>${escapeHtml(topic.title)}</strong>
+          <div class="subject-coverage"><span>${value.studied || 0}/${count} estudiadas · ${value.due || 0} repasos</span><span>${pct}%</span></div>
+          <progress value="${pct}" max="100" aria-label="Progreso del tema"></progress>
+          <div class="resume-list">${sessions.map(sessionButton).join("")}</div>
+          <div class="actions">
+            <label class="sort-label">Preguntas <select data-topic-count="${escapeHtml(topic.id)}">
+              ${[10,20,30,50].filter(n => n < count).map(n => `<option value="${n}" ${n===20?"selected":""}>${n}</option>`).join("")}
+              <option value="all" ${count<=20?"selected":""}>Todas (${count})</option>
+            </select></label>
+            <button class="btn" data-start-topic="${escapeHtml(topic.id)}" ${count ? "" : "disabled"}>${sessions.length ? "Nuevo test" : "Empezar"}</button>
+          </div>
+        </article>`;
       }).join("");
-
-      shell(
-        `<div class="topic-list">${topics}</div>`,
-        subject.title,
-        home
-      );
-
-      root.querySelectorAll("[data-start-topic]").forEach((button) => {
-        button.onclick = async () => {
-          loading("Preparando tema…");
-          try {
-            const session = await api(
-              `api/subjects/${encodeURIComponent(subjectId)}/topic`,
-              {
-                method: "POST",
-                body: {topic_id: button.dataset.startTopic},
-              }
-            );
-            state.sessionId = session.session_id;
-            await nextStudyItem();
-          } catch (error) {
-            showError(error, () => topicPicker(subjectId));
-          }
-        };
+      shell(`<div class="topic-list">${topics}</div>`, subject.title + " · Por temas", home);
+      root.querySelectorAll("[data-start-topic]").forEach(button => button.onclick = () => {
+        const topicId = button.dataset.startTopic;
+        const select = Array.from(root.querySelectorAll("[data-topic-count]")).find(el => el.dataset.topicCount === topicId);
+        const count = select?.value || "20";
+        return startStudy(subjectId, "topic", {topic_id:topicId,count:count==="all"?"all":Number(count)});
       });
-    } catch (error) {
-      showError(error);
-    }
+      bindResumes();
+    } catch (error) { showError(error, home); }
+  }
+
+  function returnToOrigin() {
+    const subjectId = state.subjectId;
+    const kind = state.session?.kind;
+    return kind === "topic" && subjectId ? topicPicker(subjectId) : home();
+  }
+
+  async function pauseStudySession() {
+    if (state.busy) return;
+    if (!state.sessionId) return returnToOrigin();
+    state.busy = true;
+    try {
+      await api(`api/sessions/${encodeURIComponent(state.sessionId)}/pause`, {method:"POST"});
+      await returnToOrigin();
+    } catch (error) { inlineError(error); }
+    finally { state.busy = false; }
   }
 
   async function finishStudySession() {
-    if (!state.sessionId) {
-      await home();
-      return;
-    }
+    if (state.busy) return;
+    state.busy = true;
     try {
-      await api(
-        `api/sessions/${encodeURIComponent(state.sessionId)}/finish`,
-        {method: "POST"}
-      );
-    } catch (_error) {
-      // Returning home is still safe; the next load will expose any
-      // remaining active session if the close request failed.
-    }
-    await home();
+      const result = await api(`api/sessions/${encodeURIComponent(state.sessionId)}/finish`, {method:"POST"});
+      state.session = {...state.session, ...result.session};
+      renderSessionComplete(state.session);
+    } catch (error) { inlineError(error); }
+    finally { state.busy = false; }
   }
 
-  async function nextStudyItem() {
-    loading("Buscando lo que más te conviene repasar…");
+  function inlineError(error) {
+    const status = document.getElementById("study-status");
+    if (status) status.textContent = error?.message || String(error);
+  }
+
+  async function nextStudyItem(advance = false) {
+    if (state.busy) return;
+    state.busy = true;
     try {
-      const data = await api(
-        `api/sessions/${encodeURIComponent(state.sessionId)}/next`
-      );
+      const path = `api/sessions/${encodeURIComponent(state.sessionId)}/${advance ? "advance" : "next"}`;
+      const data = await api(path, advance ? {method:"POST",body:{item_id:state.currentItem.id}} : {});
+      state.session = {...state.session, ...data.session};
       if (data.complete) {
-        renderSessionComplete(data.session || {});
+        renderSessionComplete(state.session);
         return;
       }
-      state.currentItem = data.item;
+      state.currentItem = data.feedback?.item || data.item;
+      state.pendingAnswer = null;
       state.itemStarted = performance.now();
-      if (data.item.type === "test") {
-        renderQuestion(data.item);
-      } else {
-        renderCard(data.item, false);
-      }
+      if (state.currentItem.type === "test") renderQuestion(state.currentItem, data.feedback);
+      else renderCard(state.currentItem,false);
+      window.scrollTo?.(0,0);
     } catch (error) {
-      showError(error);
-    }
+      if (document.getElementById("study-status")) inlineError(error);
+      else showError(error, () => nextStudyItem(advance));
+    } finally { state.busy = false; }
   }
 
-  function renderQuestion(item) {
-    shell(
-      `
-        <div class="card study-card">
-          ${examBadge(item)}
-          ${renderMarkdown(item.question_md)}
-          <div class="answers">
-            ${item.answers.map((answer) => `
-              <button class="answer" data-answer="${escapeHtml(answer.id)}">
-                ${renderMarkdown(answer.text_md)}
-              </button>
-            `).join("")}
-          </div>
-        </div>
-      `,
-      "Estudiar",
-      home
-    );
+  function studyProgress(feedback = false) {
+    const s = state.session || {};
+    const answered = s.answered_count || 0;
+    const total = s.question_count;
+    const index = Math.max(1, feedback ? answered : answered+1);
+    return `<div class="study-progress">
+      <div class="study-progress-row"><strong>${total ? `Pregunta ${Math.min(index,total)} de ${total}` : `Pregunta ${index}`}</strong>
+        <span class="muted small">${s.correct_count || 0} aciertos · ${s.incorrect_count || 0} fallos</span></div>
+      ${total ? `<progress value="${answered}" max="${total}" aria-label="Progreso de la sesión"></progress>` : ""}
+    </div>`;
+  }
 
-    root.querySelectorAll("[data-answer]").forEach((button) => {
-      button.onclick = () => submitAnswer(button.dataset.answer);
-    });
+  function renderQuestion(item, feedback = null) {
+    const selected = feedback?.answer_id;
+    const correctId = feedback?.item?.correct_answer || item.correct_answer;
+    const correctAnswer = feedback && item.answers.find(a => a.id === correctId);
+    const final = state.session?.question_count && state.session.answered_count >= state.session.question_count;
+    shell(`
+      ${studyProgress(!!feedback)}
+      <div class="card study-card">
+        ${examBadge(item)}
+        ${renderMarkdown(item.question_md)}
+        <div class="answers">
+          ${item.answers.map((answer,i) => {
+            const correct = feedback && answer.id === correctId;
+            const wrong = feedback && answer.id === selected && !correct;
+            return `<button class="answer ${correct ? "answer-correct" : wrong ? "answer-wrong" : ""}" data-answer="${escapeHtml(answer.id)}" ${feedback ? "disabled" : ""}>
+              <span class="answer-letter">${String.fromCharCode(65+i)}.</span>
+              ${renderMarkdown(answer.text_md)}
+              ${correct ? '<span class="answer-label">✓ Correcta</span>' : wrong ? '<span class="answer-label">✗ Tu respuesta</span>' : ""}
+            </button>`;
+          }).join("")}
+        </div>
+        ${feedback ? `<div class="feedback-inline ${feedback.correct ? "correct" : "incorrect"}" role="status">
+          <h2>${feedback.correct ? "Correcta" : "Incorrecta"}</h2>
+          ${!feedback.correct && correctAnswer ? `<strong>Respuesta correcta:</strong> ${renderMarkdown(correctAnswer.text_md)}` : ""}
+          ${item.explanation_md ? `<h3>Explicación</h3>${renderMarkdown(item.explanation_md)}` : ""}
+        </div>` : ""}
+        <div id="study-status" class="study-status" aria-live="polite"></div>
+      </div>
+      <div class="study-actions">
+        <button class="btn secondary" id="pause">Pausar</button>
+        <button class="btn secondary" id="finish">Terminar</button>
+        ${feedback ? `<button class="btn" id="next">${final ? "Ver resultados" : "Siguiente"} →</button>` : ""}
+      </div>
+    `, sessionLabel(state.session || {}), pauseStudySession);
+    document.getElementById("pause").onclick = pauseStudySession;
+    document.getElementById("finish").onclick = finishStudySession;
+    if (feedback) document.getElementById("next").onclick = () => nextStudyItem(true);
+    else root.querySelectorAll("[data-answer]").forEach(button => button.onclick = () => submitAnswer(button.dataset.answer));
   }
 
   async function submitAnswer(answerId) {
-    const elapsed = Math.round(performance.now() - state.itemStarted);
-    root.querySelectorAll("[data-answer]").forEach((button) => {
-      button.disabled = true;
-    });
-
+    if (state.busy) return;
+    state.busy = true;
+    const buttons = root.querySelectorAll("[data-answer]");
+    buttons.forEach(button => button.disabled = true);
+    // Keep an identical request on retry to avoid counting the same answer twice.
+    if (!state.pendingAnswer) state.pendingAnswer = {
+      item_id:state.currentItem.id, answer_id:answerId,
+      request_id:crypto.randomUUID(), response_ms:Math.round(performance.now()-state.itemStarted),
+    };
     try {
-      const result = await api(
-        `api/sessions/${encodeURIComponent(state.sessionId)}/answer`,
-        {
-          method: "POST",
-          body: {
-            item_id: state.currentItem.id,
-            answer_id: answerId,
-            request_id: crypto.randomUUID(),
-            response_ms: elapsed,
-          },
-        }
-      );
-
-      const item = result.item;
-      const correctAnswer = result.correct
-        ? null
-        : item.answers.find((answer) => answer.id === item.correct_answer);
-      shell(
-        `
-          <div class="card study-card feedback ${result.correct ? "correct" : "incorrect"}">
-            ${examBadge(item)}
-            <h2>${result.correct ? "Correcta" : "Incorrecta"}</h2>
-            ${correctAnswer ? `
-              <div>
-                <strong>Respuesta correcta:</strong>
-                ${renderMarkdown(correctAnswer.text_md)}
-              </div>
-            ` : ""}
-            ${item.explanation_md
-              ? renderMarkdown(item.explanation_md)
-              : ""}
-            <div class="actions">
-              <button class="btn" id="next">Siguiente</button>
-              <button class="btn secondary" id="finish">Terminar</button>
-            </div>
-          </div>
-        `,
-        "Estudiar"
-      );
-      document.getElementById("next").onclick = nextStudyItem;
-      document.getElementById("finish").onclick = finishStudySession;
+      const result = await api(`api/sessions/${encodeURIComponent(state.sessionId)}/answer`, {method:"POST",body:state.pendingAnswer});
+      state.session = {...state.session, ...result.session};
+      state.currentItem = result.item;
+      renderQuestion(result.item, {...result, answer_id:result.answer_id || state.pendingAnswer.answer_id});
+      state.pendingAnswer = null;
     } catch (error) {
-      showError(error);
-    }
+      inlineError(error);
+      buttons.forEach(button => button.disabled = button.dataset.answer !== state.pendingAnswer.answer_id);
+    } finally { state.busy = false; }
   }
 
   function renderCard(item, revealed) {
     shell(
       `
+        ${studyProgress()}
         <div class="card study-card">
           ${renderMarkdown(item.front_md)}
           ${revealed ? `
@@ -690,19 +743,21 @@
               : ""}
             <div class="actions">
               <button class="btn" id="reveal">Mostrar respuesta</button>
-              <button class="btn secondary" id="finish">Terminar</button>
             </div>
           `}
+          <div id="study-status" class="study-status" aria-live="polite"></div>
         </div>
+        <div class="study-actions"><button class="btn secondary" id="pause">Pausar</button><button class="btn secondary" id="finish">Terminar</button></div>
       `,
-      "Estudiar",
-      home
+      sessionLabel(state.session || {}),
+      pauseStudySession
     );
+    document.getElementById("pause").onclick = pauseStudySession;
+    document.getElementById("finish").onclick = finishStudySession;
 
     if (!revealed) {
       document.getElementById("reveal").onclick = () =>
         renderCard(item, true);
-      document.getElementById("finish").onclick = finishStudySession;
     } else {
       root.querySelectorAll("[data-rating]").forEach((button) => {
         button.onclick = () => rateCard(button.dataset.rating);
@@ -711,23 +766,27 @@
   }
 
   async function rateCard(rating) {
+    if (state.busy) return;
+    state.busy = true;
+    root.querySelectorAll("[data-rating]").forEach(button => button.disabled = true);
+    if (!state.pendingAnswer) state.pendingAnswer = {
+      item_id: state.currentItem.id, rating, request_id: crypto.randomUUID(),
+      response_ms: Math.round(performance.now()-state.itemStarted),
+    };
     try {
       await api(
         `api/sessions/${encodeURIComponent(state.sessionId)}/rate`,
         {
           method: "POST",
-          body: {
-            item_id: state.currentItem.id,
-            rating,
-            request_id: crypto.randomUUID(),
-            response_ms: Math.round(performance.now() - state.itemStarted),
-          },
+          body: state.pendingAnswer,
         }
       );
+      state.busy = false;
       await nextStudyItem();
     } catch (error) {
-      showError(error);
-    }
+      inlineError(error);
+      root.querySelectorAll("[data-rating]").forEach(button => button.disabled = button.dataset.rating !== state.pendingAnswer.rating);
+    } finally { state.busy = false; }
   }
 
   function renderSessionComplete(session) {
@@ -740,20 +799,25 @@
     shell(
       `
         <div class="card">
-          <h2>Sesión completada</h2>
+          <h2>Resultados de la sesión</h2>
           <div class="stats">
             <div class="stat"><span class="muted small">Respondidas</span><strong>${session.answered_count || 0}</strong></div>
+            <div class="stat"><span class="muted small">Aciertos</span><strong>${session.correct_count || 0}</strong></div>
+            <div class="stat"><span class="muted small">Fallos</span><strong>${session.incorrect_count || 0}</strong></div>
             <div class="stat"><span class="muted small">Acierto</span><strong>${accuracy == null ? "—" : accuracy + "%"}</strong></div>
           </div>
-          <button class="btn" id="home">Volver a asignaturas</button>
+          <button class="btn" id="home">${state.session?.kind === "topic" ? "Volver a los temas" : "Volver a asignaturas"}</button>
         </div>
       `,
-      "Buen trabajo"
+      "Buen trabajo",
+      returnToOrigin
     );
-    document.getElementById("home").onclick = home;
+    document.getElementById("home").onclick = returnToOrigin;
   }
 
   async function examIntro(subjectId) {
+    ++state.homeGeneration;
+    state.subjectId = subjectId;
     loading();
     try {
       const subject = await api(

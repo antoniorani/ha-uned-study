@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+- Corrección inmediata en la propia pregunta, con opciones resaltadas, explicación y progreso.
+- Sesiones de estudio finitas sin repetir preguntas: 20 en estudio inteligente, número configurable por tema y todos los últimos fallos.
+- Pausar, recuperar sesiones (incluida la última corrección) y finalizar con resumen; retorno al selector de temas cuando corresponda.
+- Nuevo panel inicial con progreso, últimas sesiones, asignaturas archivadas y orden personal (favoritas, nombre, actividad, progreso o manual).
+- Repaso de últimos fallos por asignatura basado en el último resultado registrado, incluidos los simulacros.
+- Migración automática de SQLite que conserva el progreso y las preferencias existentes, y sincronización de contenidos en segundo plano.
+
 ## 0.2.1
 
 - Al abrir el panel principal se comprueba inmediatamente el repositorio de contenidos, por lo que las nuevas asignaturas aparecen sin esperar al intervalo periódico ni reiniciar el add-on.
