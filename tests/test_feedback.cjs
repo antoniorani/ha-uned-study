@@ -11,13 +11,20 @@ const appSource = readFileSync(
   "utf8"
 );
 
-function launchStudy(explanation = "") {
+function launchStudy(explanation = "", {topic = false} = {}) {
   const answerA = {dataset: {answer: "a"}};
   const answerB = {dataset: {answer: "b"}};
   const start = {dataset: {continue: "demo"}};
+  const topicButton = {dataset:{topic:"demo"}};
+  const startTopic = {dataset:{startTopic:"t"}};
+  const topicCount = {dataset:{topicCount:"t"}, value:"all"};
+  const calls = [];
   const root = {
     innerHTML: "",
     querySelectorAll(selector) {
+      if (selector === "[data-topic]" && this.innerHTML.includes('data-topic="demo"')) return [topicButton];
+      if (selector === "[data-start-topic]" && this.innerHTML.includes('data-start-topic="t"')) return [startTopic];
+      if (selector === "[data-topic-count]") return [topicCount];
       if (selector === "[data-continue]" && this.innerHTML.includes('data-continue="demo"')) {
         return [start];
       }
@@ -51,22 +58,31 @@ function launchStudy(explanation = "") {
   };
   const response = (value) => ({ok: true, json: async () => value});
   const fetch = async (url, options = {}) => {
-    if (url.endsWith("/api/dashboard")) {
+    calls.push(url);
+    if (url.includes("/api/dashboard?")) {
       return response({
         subjects: [{id: "demo", title: "Demo", type: "test"}],
         content: {last_sync: "ok"},
       });
     }
+    if (url.endsWith("/api/subjects/demo")) {
+      return response({title:"Demo", topics:[{id:"t",title:"Tema 1"}], statistics:{topics:[{id:"t",total:3}]}});
+    }
+    if (url.endsWith("/api/subjects/demo/topic")) {
+      return response({session_id:"s1", kind:"topic", subject_id:"demo", topic_id:"t", question_count:3});
+    }
+    if (url.endsWith("/api/sessions/s1/pause")) return response({ok:true});
+    if (url.endsWith("/api/sessions/s1/finish")) return response({session:{answered_count:1,correct_count:1,incorrect_count:0,kind:topic?"topic":"adaptive"}});
     if (url.endsWith("/api/subjects/demo/continue")) {
-      return response({session_id: "s1", kind: "study"});
+      return response({session_id: "s1", kind: "adaptive", question_count: 20});
     }
     if (url.endsWith("/api/sessions/s1/next")) {
-      return response({item});
+      return response({item, session: {question_count:20, answered_count:0}});
     }
     if (url.endsWith("/api/sessions/s1/answer")) {
       const {answer_id} = JSON.parse(options.body);
       return response({
-        correct: answer_id === "a",
+        correct: answer_id === "a", answer_id, session: {question_count:20, answered_count:1},
         item: {...item, correct_answer: "a", explanation_md: explanation},
       });
     }
@@ -84,7 +100,7 @@ function launchStudy(explanation = "") {
     crypto: {randomUUID: () => "request-id"},
   }, {filename: "app.js"});
 
-  return {root, start, answerA, answerB};
+  return {root, start, answerA, answerB, topicButton, startTopic, controls, calls};
 }
 
 async function answerQuestion(choice, explanation = "") {
@@ -101,6 +117,9 @@ async function answerQuestion(choice, explanation = "") {
 test("incorrect test answer reveals the correct option without an explanation", async () => {
   const html = await answerQuestion("answerB");
   assert.match(html, /<h2>Incorrecta<\/h2>/);
+  assert.match(html, /¿Qué opción es correcta\?/);
+  assert.match(html, /answer-correct/);
+  assert.match(html, /answer-wrong/);
   assert.match(html, /Respuesta correcta:/);
   assert.match(html, /<strong>Opción válida<\/strong>/);
 });
@@ -116,4 +135,29 @@ test("correct test answer keeps its existing feedback", async () => {
   assert.match(html, /<h2>Correcta<\/h2>/);
   assert.doesNotMatch(html, /Respuesta correcta:/);
   assert.match(html, /Bien <strong>hecho<\/strong>\./);
+});
+
+
+test("back from a topic test pauses and returns to topics rather than dashboard", async () => {
+  const app = launchStudy("", {topic:true});
+  await new Promise(resolve => setImmediate(resolve));
+  await app.topicButton.onclick();
+  await app.startTopic.onclick();
+  await app.controls.get("back").onclick();
+  assert.match(app.root.innerHTML, /Tema 1/);
+  assert.ok(app.calls.at(-2).endsWith("/pause"));
+  assert.ok(app.calls.at(-1).endsWith("/api/subjects/demo"));
+});
+
+test("finishing a topic session shows results and returns to topic picker", async () => {
+  const app = launchStudy("", {topic:true});
+  await new Promise(resolve => setImmediate(resolve));
+  await app.topicButton.onclick();
+  await app.startTopic.onclick();
+  await app.answerA.onclick();
+  await app.controls.get("finish").onclick();
+  assert.match(app.root.innerHTML, /Resultados de la sesión/);
+  assert.match(app.root.innerHTML, /Volver a los temas/);
+  await app.controls.get("home").onclick();
+  assert.match(app.root.innerHTML, /Tema 1/);
 });

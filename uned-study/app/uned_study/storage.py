@@ -11,7 +11,7 @@ from typing import Any
 
 from .scheduler import Progress, ScheduleDecision
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _now() -> str:
@@ -51,7 +51,14 @@ class Storage:
                     favorite INTEGER NOT NULL DEFAULT 0,
                     favorite_order INTEGER,
                     last_studied_at TEXT,
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    display_order INTEGER,
                     PRIMARY KEY(user_id, subject_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS user_settings(
+                    user_id TEXT PRIMARY KEY,
+                    sort_mode TEXT NOT NULL DEFAULT 'favorites'
                 );
 
                 CREATE TABLE IF NOT EXISTS item_progress(
@@ -118,6 +125,13 @@ class Storage:
                     "INSERT INTO meta(key,value) VALUES('schema_version',?)",
                     (str(SCHEMA_VERSION),),
                 )
+            elif int(row["value"]) == 1:
+                columns = {record["name"] for record in db.execute("PRAGMA table_info(user_subjects)")}
+                if "archived" not in columns:
+                    db.execute("ALTER TABLE user_subjects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+                if "display_order" not in columns:
+                    db.execute("ALTER TABLE user_subjects ADD COLUMN display_order INTEGER")
+                db.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
             elif int(row["value"]) != SCHEMA_VERSION:
                 raise RuntimeError(
                     f"Unsupported UNED Study database schema {row['value']}"
@@ -130,7 +144,7 @@ class Storage:
     def preferences(self, user_id: str) -> dict[str, dict[str, Any]]:
         with self._lock, self.connect() as db:
             rows = db.execute(
-                """SELECT subject_id,favorite,favorite_order,last_studied_at
+                """SELECT subject_id,favorite,favorite_order,last_studied_at,archived,display_order
                    FROM user_subjects WHERE user_id=?""",
                 (user_id,),
             ).fetchall()
@@ -139,6 +153,8 @@ class Storage:
                 "favorite": bool(row["favorite"]),
                 "favorite_order": row["favorite_order"],
                 "last_studied_at": row["last_studied_at"],
+                "archived": bool(row["archived"]),
+                "display_order": row["display_order"],
             }
             for row in rows
         }
@@ -174,6 +190,103 @@ class Storage:
                        END""",
                 (user_id, subject_id, int(favorite), order),
             )
+
+    def set_archived(self, user_id: str, subject_id: str, archived: bool) -> None:
+        with self._lock, self.connect() as db:
+            db.execute(
+                """INSERT INTO user_subjects(user_id,subject_id,archived)
+                   VALUES(?,?,?) ON CONFLICT(user_id,subject_id) DO UPDATE SET
+                   archived=excluded.archived""",
+                (user_id, subject_id, int(archived)),
+            )
+
+    def sort_mode(self, user_id: str) -> str:
+        with self._lock, self.connect() as db:
+            row = db.execute("SELECT sort_mode FROM user_settings WHERE user_id=?", (user_id,)).fetchone()
+        return row["sort_mode"] if row else "favorites"
+
+    def set_order(self, user_id: str, mode: str, ids: list[str] | None = None) -> None:
+        with self._lock, self.connect() as db:
+            db.execute(
+                """INSERT INTO user_settings(user_id,sort_mode) VALUES(?,?)
+                   ON CONFLICT(user_id) DO UPDATE SET sort_mode=excluded.sort_mode""",
+                (user_id, mode),
+            )
+            if ids is not None:
+                db.executemany(
+                    """INSERT INTO user_subjects(user_id,subject_id,display_order)
+                       VALUES(?,?,?) ON CONFLICT(user_id,subject_id) DO UPDATE SET
+                       display_order=excluded.display_order""",
+                    [(user_id, subject_id, index) for index, subject_id in enumerate(ids)],
+                )
+
+    def last_failed_ids(self, user_id: str, subject_id: str) -> set[str]:
+        with self._lock, self.connect() as db:
+            rows = db.execute(
+                """SELECT item_id FROM item_progress
+                   WHERE user_id=? AND subject_id=? AND last_result='incorrect'""",
+                (user_id, subject_id),
+            ).fetchall()
+        return {row["item_id"] for row in rows}
+
+    def resumable_sessions(self, user_id: str, subject_id: str) -> list[dict[str, Any]]:
+        with self._lock, self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM study_sessions WHERE user_id=? AND subject_id=?
+                   AND state IN ('active','paused') ORDER BY updated_at DESC""",
+                (user_id, subject_id),
+            ).fetchall()
+        return [self._session_dict(row) for row in rows]
+
+    def resume_session(self, user_id: str, session_id: str) -> dict[str, Any] | None:
+        with self._lock, self.connect() as db:
+            row = db.execute(
+                """SELECT * FROM study_sessions WHERE user_id=? AND session_id=?
+                   AND state IN ('active','paused')""", (user_id, session_id),
+            ).fetchone()
+            if row is None:
+                return None
+            db.execute(
+                """UPDATE study_sessions SET state='paused',updated_at=?
+                   WHERE user_id=? AND subject_id=? AND state='active' AND session_id<>?""",
+                (_now(), user_id, row["subject_id"], session_id),
+            )
+            db.execute("UPDATE study_sessions SET state='active',updated_at=? WHERE user_id=? AND session_id=?",
+                       (_now(), user_id, session_id))
+            updated = db.execute("SELECT * FROM study_sessions WHERE user_id=? AND session_id=?", (user_id, session_id)).fetchone()
+        return self._session_dict(updated)
+
+    def pause_session(self, user_id: str, session_id: str) -> bool:
+        with self._lock, self.connect() as db:
+            result = db.execute(
+                """UPDATE study_sessions SET state='paused',updated_at=?
+                   WHERE user_id=? AND session_id=? AND state IN ('active','paused')""",
+                (_now(), user_id, session_id),
+            )
+        return result.rowcount == 1
+
+    def session_reviewed_ids(self, user_id: str, session_id: str) -> set[str]:
+        with self._lock, self.connect() as db:
+            rows = db.execute("SELECT item_id FROM review_history WHERE user_id=? AND session_id=?",
+                              (user_id, session_id)).fetchall()
+        return {row["item_id"] for row in rows}
+
+    def advance_feedback(self, user_id: str, session_id: str, item_id: str) -> bool:
+        with self._lock, self.connect() as db:
+            row = db.execute("SELECT state_json FROM study_sessions WHERE user_id=? AND session_id=? AND state='active'",
+                             (user_id, session_id)).fetchone()
+            if row is None:
+                return False
+            data = json.loads(row["state_json"])
+            feedback = data.get("feedback")
+            if feedback is None:
+                return True
+            if feedback["item"]["id"] != item_id:
+                return False
+            data.pop("feedback")
+            db.execute("UPDATE study_sessions SET state_json=?,updated_at=? WHERE user_id=? AND session_id=?",
+                       (json.dumps(data), _now(), user_id, session_id))
+            return True
 
     def progress_map(
         self,
@@ -300,6 +413,16 @@ class Storage:
         assert session is not None
         return session
 
+    def claim_current_item(self, user_id: str, session_id: str, item_id: str, answered_count: int) -> bool:
+        with self._lock, self.connect() as db:
+            result = db.execute(
+                """UPDATE study_sessions SET current_item_id=?,updated_at=?
+                   WHERE user_id=? AND session_id=? AND state='active'
+                   AND answered_count=?""",
+                (item_id, _now(), user_id, session_id, answered_count),
+            )
+        return result.rowcount == 1
+
     def set_current_item(
         self,
         user_id: str,
@@ -390,6 +513,8 @@ class Storage:
         rating: str | None,
         response_ms: int | None,
         decision: ScheduleDecision,
+        require_current: bool = False,
+        feedback: dict[str, Any] | None = None,
     ) -> bool:
         now = _now()
         correct = result == "correct"
@@ -401,6 +526,19 @@ class Storage:
             ).fetchone()
             if existing:
                 return False
+
+            if require_current:
+                session = db.execute(
+                    "SELECT state,current_item_id,state_json FROM study_sessions WHERE user_id=? AND session_id=?",
+                    (user_id, session_id),
+                ).fetchone()
+                if session is None or session["state"] != "active" or session["current_item_id"] != item_id:
+                    raise ValueError("Question is no longer current")
+                if feedback is not None:
+                    data = json.loads(session["state_json"])
+                    data["feedback"] = feedback
+                    db.execute("UPDATE study_sessions SET state_json=? WHERE user_id=? AND session_id=?",
+                               (json.dumps(data), user_id, session_id))
 
             previous = db.execute(
                 """SELECT times_seen,correct_count,incorrect_count,streak
