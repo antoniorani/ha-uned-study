@@ -2,6 +2,7 @@
 
 ## 0.3.0
 
+- Icono nativo de Home Assistant reparado (PNG válido de 128×128), conservando el logotipo y el estilo visual.
 - Corrección inmediata en la propia pregunta, con opciones resaltadas, explicación y progreso.
 - Sesiones de estudio finitas sin repetir preguntas: 20 en estudio inteligente, número configurable por tema y todos los últimos fallos.
 - Pausar, recuperar sesiones (incluida la última corrección) y finalizar con resumen; retorno al selector de temas cuando corresponda.
